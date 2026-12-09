@@ -266,8 +266,14 @@ BOOLEAN CtrlQueue::GetEdidInfo(PGPU_VBUFFER buf, UINT id, PBYTE edid)
 	PGPU_CMD_GET_EDID cmd = (PGPU_CMD_GET_EDID)buf->buf;
 	PGPU_RESP_EDID resp = (PGPU_RESP_EDID)buf->resp_buf;
 
-	if (resp->hdr.type != VIRTIO_GPU_RESP_OK_EDID && id >= MAX_SCAN_OUT) {
+	// Reject any non-OK EDID response so an invalid/timed-out response does not overwrite a
+	// valid EDID buffer.
+	if (resp->hdr.type != VIRTIO_GPU_RESP_OK_EDID) {
 		DBGPRINT("Type = %x: disabled\n", resp->hdr.type);
+		return FALSE;
+	}
+	if (id >= MAX_SCAN_OUT) {
+		ERR("GetEdidInfo: id=%u out of range\n", id);
 		return FALSE;
 	}
 	if (cmd->scanout != id) {

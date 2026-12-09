@@ -23,6 +23,7 @@ Environment:
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, IntelVirtDisplayKMDCreateDevice)
+#pragma alloc_text(PAGE, IntelVirtDisplayKMDEvtFileCleanup)
 #endif
 
 NTSTATUS
@@ -49,10 +50,18 @@ Return Value:
 	PDEVICE_CONTEXT pDeviceContext;
 	WDFDEVICE device;
 	NTSTATUS status;
+	WDF_FILEOBJECT_CONFIG fileConfig;
 
 	PAGED_CODE();
 	TRACING();
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes, DEVICE_CONTEXT);
+
+	// Route file-handle cleanup to us so any locked frame-buffer pages are
+	// released even if the client never sends IOCTL_INTELVIRTDISPLAY_RELEASE_FB
+	// before its handle closes (see IntelVirtDisplayKMDEvtFileCleanup).
+	WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK,
+							   IntelVirtDisplayKMDEvtFileCleanup);
+	WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, WDF_NO_OBJECT_ATTRIBUTES);
 
 	status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &device);
 
@@ -119,6 +128,40 @@ Return Value:
 	}
 
 	return status;
+}
+
+/*++
+
+Routine Description:
+
+	IntelVirtDisplayKMDEvtFileCleanup Called by the framework when a handle to
+	this device is being closed (including as a result of the owning process
+	being force-terminated). If that handle previously locked a screen's staging
+	buffer via a present/set-mode IOCTL and never sent IOCTL_INTELVIRTDISPLAY_RELEASE_FB,
+	release it here so the locked MDL never outlives the process that owns those pages
+	(PROCESS_HAS_LOCKED_PAGES).
+
+Arguments:
+
+	FileObject - The WDF file object being cleaned up.
+
+Return Value:
+
+	void
+
+--*/
+VOID IntelVirtDisplayKMDEvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
+{
+	PAGED_CODE();
+	TRACING();
+
+	WDFDEVICE device = WdfFileObjectGetDevice(FileObject);
+	PDEVICE_CONTEXT pDeviceContext = DeviceGetContext(device);
+	VioGpuAdapterLite *pAdapter = (VioGpuAdapterLite *)(pDeviceContext ? pDeviceContext->pvDeviceExtension : NULL);
+
+	if (pAdapter) {
+		pAdapter->ReleaseFrameBuffersForFileObject(FileObject);
+	}
 }
 
 NTSTATUS IntelVirtDisplayKMDEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,

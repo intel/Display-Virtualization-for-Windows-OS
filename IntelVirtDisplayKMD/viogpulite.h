@@ -134,6 +134,11 @@ public:
 	UINT m_FbStride;
 	VioGpuObj *m_pCursorBuf;
 	VioGpuMemSegment m_CursorSegment;
+	// File object whose IOCTL caused m_FrameSegment to lock user-mode pages.
+	// Lets EvtFileCleanup release the segment if that handle closes without
+	// ever sending IOCTL_INTELVIRTDISPLAY_RELEASE_FB (e.g. the owning process
+	// is force-terminated), so locked pages never outlive their process.
+	WDFFILEOBJECT m_LockOwner;
 	BOOL m_FlushCount;
 	// Number of consecutive frames dropped because m_FlushCount stayed non-zero.
 	// Guards against a lost/dropped flush completion wedging the screen forever.
@@ -206,16 +211,19 @@ class VioGpuAdapterLite : public IVioGpuAdapterLite
 public:
 	VioGpuAdapterLite(_In_ PVOID pvDeviceContext);
 	~VioGpuAdapterLite(void);
-	NTSTATUS SetCurrentModeExt(CURRENT_MODE *pCurrentMode);
+	NTSTATUS SetCurrentModeExt(CURRENT_MODE *pCurrentMode, _In_opt_ WDFFILEOBJECT FileObject = NULL);
 	// Tear down the persistent scanout resource for a screen. Called when the
 	// UMD is about to unmap the staging buffer those guest pages belong to.
 	NTSTATUS ReleaseFrameBuffer(UINT32 screen_num);
+	// Releases any screen whose frame segment was locked on behalf of FileObject.
+	// Called from EvtFileCleanup so a handle close always unlocks its pages.
+	VOID ReleaseFrameBuffersForFileObject(_In_ WDFFILEOBJECT FileObject);
 	NTSTATUS SetPowerState(DEVICE_POWER_STATE DevicePowerState);
 	NTSTATUS HWInit(WDFCMRESLIST pResList, DXGK_DISPLAY_INFORMATION *pDispInfo);
 	NTSTATUS HWClose(void);
 	NTSTATUS ExecutePresentDisplayZeroCopy(_In_ BYTE *SrcAddr, _In_ UINT SrcBytesPerPixel, _In_ LONG SrcPitch,
 										   _In_ UINT SrcWidth, _In_ UINT SrcHeight, _In_ UINT ScreenNum,
-										   _In_ UINT Stride);
+										   _In_ UINT Stride, _In_opt_ WDFFILEOBJECT FileObject = NULL);
 	VOID BlackOutScreen(CURRENT_MODE *pCurrentMod);
 	BOOLEAN InterruptRoutine(_In_ ULONG MessageNumber);
 	VOID DpcRoutine(void);
@@ -248,7 +256,8 @@ private:
 	void ProcessEdid(UINT32 screen_num);
 	BOOLEAN GetEdids(UINT32 screen_num);
 	void AddEdidModes(UINT32 screen_num);
-	void CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, FrameBufSlot bufType, CURRENT_MODE *pCurrentMode);
+	void CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, FrameBufSlot bufType, CURRENT_MODE *pCurrentMode,
+							  _In_opt_ WDFFILEOBJECT FileObject);
 	void FlushFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
 	void DestroyFrameBufferSlotObj(UINT32 screen_num, FrameBufSlot bufSlot, BOOLEAN bReset);
 	void DestroyFrameBufferObj(VioGpuObj **ppFbuf, BOOLEAN bReset);
