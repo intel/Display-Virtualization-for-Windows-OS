@@ -75,6 +75,7 @@ ScreenInfo::ScreenInfo(void)
 	m_pCursorBuf = NULL;
 	m_FlushCount = 0;
 	m_FlushStallCount = 0;
+	m_LockOwner = NULL;
 	enabled = FALSE;
 	RtlZeroMemory(&mode_list, sizeof(output_modelist));
 	RtlZeroMemory(&gpu_disp_mode_ext, sizeof(GPU_DISP_MODE_EXT) * MAX_MODELIST_SIZE);
@@ -170,7 +171,7 @@ static BOOLEAN IsSameMode(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurr
 	return result;
 }
 
-NTSTATUS VioGpuAdapterLite::SetCurrentModeExt(CURRENT_MODE *pCurrentMode)
+NTSTATUS VioGpuAdapterLite::SetCurrentModeExt(CURRENT_MODE *pCurrentMode, WDFFILEOBJECT FileObject)
 {
 	NTSTATUS status = STATUS_UNSUCCESSFUL;
 
@@ -271,7 +272,7 @@ NTSTATUS VioGpuAdapterLite::SetCurrentModeExt(CURRENT_MODE *pCurrentMode)
 			scr.m_FbWidth = pCurrentMode->DispInfo.Width;
 			scr.m_FbHeight = pCurrentMode->DispInfo.Height;
 			scr.m_FbStride = pCurrentMode->Stride;
-			CreateFrameBufferObj(&scr.m_ModeInfo[idx], FrameBufSlot::Front, pCurrentMode);
+			CreateFrameBufferObj(&scr.m_ModeInfo[idx], FrameBufSlot::Front, pCurrentMode, FileObject);
 			DBGPRINT("screen %d: created persistent framebuffer (%d x %d) stride=%d\n", targetId,
 					 scr.m_ModeInfo[idx].VisScreenWidth, scr.m_ModeInfo[idx].VisScreenHeight, pCurrentMode->Stride);
 		} else {
@@ -313,6 +314,7 @@ NTSTATUS VioGpuAdapterLite::ReleaseFrameBuffer(UINT32 screen_num)
 
 	// Unlock/free the MDL built over the UMD's staging pages.
 	scr.m_FrameSegment.Close();
+	scr.m_LockOwner = NULL;
 
 	// Forget the cached identity so the next present rebuilds from scratch.
 	scr.m_FbSrcAddr = NULL;
@@ -329,6 +331,47 @@ NTSTATUS VioGpuAdapterLite::ReleaseFrameBuffer(UINT32 screen_num)
 	KeReleaseMutex(&scr.m_segmentMutex, FALSE);
 
 	return STATUS_SUCCESS;
+}
+/*++
+
+Routine Description :
+
+	Releases frame buffers locked on behalf of the specified file object.
+	Called during file cleanup so user pages are unlocked if the client
+	closes its handle without sending IOCTL_INTELVIRTDISPLAY_RELEASE_FB.
+	This prevents the locked MDL from outliving the owning process and
+	causing PROCESS_HAS_LOCKED_PAGES.
+
+Arguments :
+
+	FileObject - The WDF file object whose frame buffers should be released		.
+
+Return Value :
+
+	None.
+
+--*/
+
+VOID VioGpuAdapterLite::ReleaseFrameBuffersForFileObject(_In_ WDFFILEOBJECT FileObject)
+{
+	PAGED_CODE();
+	TRACING();
+
+	if (FileObject == NULL) {
+		return;
+	}
+
+	// Safety net for PROCESS_HAS_LOCKED_PAGES: if the handle that locked a
+	// screen's staging buffer is closing (gracefully, or because its process
+	// is being force-terminated during device disable/uninstall) without ever
+	// sending IOCTL_INTELVIRTDISPLAY_RELEASE_FB, release it here instead of
+	// letting the MDL outlive the process's address space.
+	for (UINT32 i = 0; i < m_u32NumScanouts; i++) {
+		if (m_screen[i].m_LockOwner == FileObject) {
+			DBGPRINT("screen %u: owning file object closing without RELEASE_FB, releasing framebuffer\n", i);
+			ReleaseFrameBuffer(i);
+		}
+	}
 }
 
 NTSTATUS VioGpuAdapterLite::VioGpuAdapterLiteInit()
@@ -645,6 +688,7 @@ NTSTATUS VioGpuAdapterLite::HWClose(void)
 	for (UINT32 i = 0; i < m_u32NumScanouts; i++) {
 		if (m_screen[i].m_FrameSegment.GetFbVAddr()) {
 			m_screen[i].m_FrameSegment.Close();
+			m_screen[i].m_LockOwner = NULL;
 		}
 		if (m_screen[i].m_CursorSegment.GetFbVAddr()) {
 			m_screen[i].m_CursorSegment.Close();
@@ -692,7 +736,8 @@ BOOLEAN FindUpdateRect(_In_ ULONG NumMoves, _In_ D3DKMT_MOVE_RECT *pMoves, _In_ 
 
 NTSTATUS VioGpuAdapterLite::ExecutePresentDisplayZeroCopy(_In_ BYTE *SrcAddr, _In_ UINT SrcBytesPerPixel,
 														  _In_ LONG SrcPitch, _In_ UINT SrcWidth, _In_ UINT SrcHeight,
-														  _In_ UINT ScreenNum, _In_ UINT Stride)
+														  _In_ UINT ScreenNum, _In_ UINT Stride,
+														  WDFFILEOBJECT FileObject)
 {
 	PAGED_CODE();
 	TRACING();
@@ -711,7 +756,7 @@ NTSTATUS VioGpuAdapterLite::ExecutePresentDisplayZeroCopy(_In_ BYTE *SrcAddr, _I
 	// (m_screen_mutex is acquired inside SetCurrentModeExt).
 	// Inverting this order on any new call site will cause deadlock.
 	KeWaitForMutexObject(&m_screen[ScreenNum].m_segmentMutex, Executive, KernelMode, FALSE, NULL);
-	NTSTATUS status = SetCurrentModeExt(&tempCurrentMode);
+	NTSTATUS status = SetCurrentModeExt(&tempCurrentMode, FileObject);
 
 	// The scanout resource is persistent: it is created once and its guest
 	// backing pages are handed to the host (AttachBacking / udmabuf) for the
@@ -1337,7 +1382,7 @@ void VioGpuAdapterLite::FlushFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, C
 }
 
 void VioGpuAdapterLite::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, FrameBufSlot bufSlot,
-											 CURRENT_MODE *pCurrentMode)
+											 CURRENT_MODE *pCurrentMode, WDFFILEOBJECT FileObject)
 {
 	UINT resid, format, size;
 	VioGpuObj *obj;
@@ -1359,15 +1404,20 @@ void VioGpuAdapterLite::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, 
 	if (pCurrentMode->FrameBuffer.Ptr) {
 		if (m_screen[pCurrentMode->DispInfo.TargetId].m_FrameSegment.GetFbVAddr()) {
 			m_screen[pCurrentMode->DispInfo.TargetId].m_FrameSegment.Close();
+			m_screen[pCurrentMode->DispInfo.TargetId].m_LockOwner = NULL;
 		}
 		if (!m_screen[pCurrentMode->DispInfo.TargetId].m_FrameSegment.InitExt(size, pCurrentMode->FrameBuffer.Ptr)) {
 			ERR("Failed to initialize external framebuffer segment\n");
 			m_Idr.PutId(resid);
 			return;
 		}
+		// Remember whose handle owns these locked pages so EvtFileCleanup can
+		// unlock them if that handle closes without an explicit RELEASE_FB.
+		m_screen[pCurrentMode->DispInfo.TargetId].m_LockOwner = FileObject;
 	} else if (m_screen[pCurrentMode->DispInfo.TargetId].m_FrameSegment.GetFbVAddr() &&
 			   size > m_screen[pCurrentMode->DispInfo.TargetId].m_FrameSegment.GetSize()) {
 		m_screen[pCurrentMode->DispInfo.TargetId].m_FrameSegment.Close();
+		m_screen[pCurrentMode->DispInfo.TargetId].m_LockOwner = NULL;
 		m_screen[pCurrentMode->DispInfo.TargetId].m_FrameSegment.Init(size, NULL);
 	}
 
@@ -1556,11 +1606,13 @@ VOID VioGpuAdapterLite::FillPresentStatus(struct hp_info *info)
 	}
 }
 
+PAGED_CODE_SEG_END
+
+// Called from EvtInterruptDisable at DIRQL, so this must stay out of the PAGE
+// code section: touching paged-out code above APC_LEVEL bugchecks with 0xD1.
 void VioGpuAdapterLite::DisableInterruptExt()
 {
 	TRACING();
 	m_CtrlQueue.DisableInterrupt();
 	m_CursorQueue.DisableInterrupt();
 }
-
-PAGED_CODE_SEG_END

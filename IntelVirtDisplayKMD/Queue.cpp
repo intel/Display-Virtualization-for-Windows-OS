@@ -413,7 +413,7 @@ static NTSTATUS IoctlRequestSetMode(const PDEVICE_CONTEXT DeviceContext, const s
 	// back-pressure left over from a previous swapchain instance.
 	tempCurrentMode.SetMode = TRUE;
 
-	status = pAdapter->SetCurrentModeExt(&tempCurrentMode);
+	status = pAdapter->SetCurrentModeExt(&tempCurrentMode, WdfRequestGetFileObject(Request));
 	if (status != STATUS_SUCCESS) {
 		ERR("SetCurrentModeExt failed with status = %d\n", status);
 		WdfRequestComplete(Request, STATUS_UNSUCCESSFUL);
@@ -532,7 +532,8 @@ static NTSTATUS IoctlRequestPresentFb(const PDEVICE_CONTEXT DeviceContext, const
 	}
 
 	status = pAdapter->ExecutePresentDisplayZeroCopy((BYTE *)ptr->addr, ptr->bitrate, ptr->pitch, ptr->width,
-													 ptr->height, ptr->screen_num, ptr->stride);
+													 ptr->height, ptr->screen_num, ptr->stride,
+													 WdfRequestGetFileObject(Request));
 
 	if (status != STATUS_SUCCESS) {
 		ERR("ExecutePresentDisplayZeroCopy failed with status = %d\n", status);

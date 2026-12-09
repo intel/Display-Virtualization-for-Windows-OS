@@ -56,4 +56,8 @@ EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED IntelVirtDisplayKMDEvtDeviceD0Exi
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED IntelVirtDisplayKMDEvtDeviceD0EntryPostInterruptsEnabled;
 EVT_WDF_INTERRUPT_ENABLE IntelVirtDisplayKMDEvtInterruptEnable;
 EVT_WDF_INTERRUPT_DISABLE IntelVirtDisplayKMDEvtInterruptDisable;
+// Guarantees locked frame-buffer pages are released when a client handle
+// closes, even if the client never sent IOCTL_INTELVIRTDISPLAY_RELEASE_FB
+// (e.g. its process is force-terminated), preventing PROCESS_HAS_LOCKED_PAGES.
+EVT_WDF_FILE_CLEANUP IntelVirtDisplayKMDEvtFileCleanup;
 EXTERN_C_END
